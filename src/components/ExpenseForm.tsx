@@ -72,7 +72,8 @@ export const ExpenseForm: React.FC<ExpenseFormProps> = ({ categories, sessions =
     
     triggerHaptic();
     
-    const selectedDate = new Date(date);
+    const [year, month, day] = date.split('-').map(Number);
+    const selectedDate = new Date(year, month - 1, day);
     const now = new Date();
     selectedDate.setHours(now.getHours(), now.getMinutes(), now.getSeconds(), now.getMilliseconds());
 
@@ -92,7 +93,7 @@ export const ExpenseForm: React.FC<ExpenseFormProps> = ({ categories, sessions =
     setOriginalAmount('');
     setOriginalCurrency(baseCurrency);
     setDescription('');
-    setDate(new Date().toISOString().split('T')[0]);
+    setDate(getLocalDateString());
     setSmsText('');
     setIsOpen(false);
   };

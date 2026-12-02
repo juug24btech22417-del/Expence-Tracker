@@ -30,18 +30,34 @@ export const EditExpenseModal: React.FC<EditExpenseModalProps> = ({
     expense.sessionId || (sessions[0]?.id || 'college')
   );
   const [description, setDescription] = useState(expense.description);
-  const [date, setDate] = useState(new Date(expense.date).toISOString().split('T')[0]);
+  const [date, setDate] = useState(() => {
+    const d = new Date(expense.date);
+    const offset = d.getTimezoneOffset();
+    return new Date(d.getTime() - offset * 60000).toISOString().split('T')[0];
+  });
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!amount || isNaN(Number(amount))) return;
-    
+
+    const [year, month, day] = date.split('-').map(Number);
+    const original = new Date(expense.date);
+    const updatedDate = new Date(
+      year,
+      month - 1,
+      day,
+      original.getHours(),
+      original.getMinutes(),
+      original.getSeconds(),
+      original.getMilliseconds()
+    );
+
     onUpdate(expense.id, {
       amount: Number(amount),
       categoryId,
       sessionId,
       description: description || categories.find(c => c.id === categoryId)?.name || 'Expense',
-      date: new Date(date).toISOString(),
+      date: updatedDate.toISOString(),
     });
     
     onClose();

@@ -47,6 +47,16 @@ export interface Subscription {
   status: 'active' | 'cancelled';
 }
 
+export interface DailyBudgetPlan {
+  id: string;
+  sessionId: string;
+  totalBudget: number;
+  startDate: string; // YYYY-MM-DD local date
+  endDate: string;   // YYYY-MM-DD local date (inclusive)
+  createdAt: string;
+  updatedAt: string;
+}
+
 export const DEFAULT_SESSIONS: Session[] = [
   {
     id: 'college',

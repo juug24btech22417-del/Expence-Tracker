@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Mic, Camera, LayoutDashboard, List, PieChart as ChartIcon, Sparkles, Wallet, Plane, Users, Square, Settings, AlertTriangle, CreditCard, Layers } from 'lucide-react';
-import { Expense, CategoryId, Budget, CategoryDefinition, DEFAULT_CATEGORIES, RegretStatus, Subscription, Session, DEFAULT_SESSIONS } from './types';
+import { Expense, CategoryId, Budget, CategoryDefinition, DEFAULT_CATEGORIES, RegretStatus, Subscription, Session, DEFAULT_SESSIONS, DailyBudgetPlan } from './types';
 import { GlassCard } from './components/GlassCard';
 import { ExpenseForm } from './components/ExpenseForm';
 import { ExpenseList } from './components/ExpenseList';
@@ -15,6 +15,8 @@ import { SubscriptionAlerts } from './components/SubscriptionAlerts';
 import { AIAssistant } from './components/AIAssistant';
 import { SessionBar } from './components/SessionBar';
 import { SessionManagerModal } from './components/SessionManagerModal';
+import { DailyBudgetCard } from './components/DailyBudgetCard';
+import { calculateDailyBudgetMetrics } from './utils/dailyBudgetUtils';
 import { motion, AnimatePresence } from 'motion/react';
 import { parseExpenseWithAI, scanReceiptWithAI, parseAudioExpenseWithAI, parseSMSTransactionWithAI, estimateCarbonFootprintWithAI } from './services/geminiService';
 import { Waves } from './components/Waves';
@@ -68,6 +70,15 @@ export default function App() {
       { categoryId: 'shopping', amount: 3000 },
     ];
   });
+  const [dailyBudgetPlans, setDailyBudgetPlans] = useState<Record<string, DailyBudgetPlan>>(() => {
+    const saved = localStorage.getItem('dailyBudgetPlans');
+    if (saved) {
+      try {
+        return JSON.parse(saved);
+      } catch (e) {}
+    }
+    return {};
+  });
   const [activeTab, setActiveTab] = useState<'dashboard' | 'history' | 'stats' | 'cashflow' | 'budgets' | 'regret' | 'subscriptions'>('dashboard');
   const [isScanning, setIsScanning] = useState(false);
   const [isListening, setIsListening] = useState(false);
@@ -102,6 +113,10 @@ export default function App() {
     localStorage.setItem('budgets', JSON.stringify(budgets));
   }, [budgets]);
 
+  useEffect(() => {
+    localStorage.setItem('dailyBudgetPlans', JSON.stringify(dailyBudgetPlans));
+  }, [dailyBudgetPlans]);
+
   const defaultSessionId = sessions[0]?.id || 'college';
 
   // Filtered expenses based on active session
@@ -111,6 +126,28 @@ export default function App() {
   }, [expenses, activeSessionId, defaultSessionId]);
 
   const totalSpent = filteredExpenses.reduce((sum, e) => sum + e.amount, 0);
+
+  const activeSessionName =
+    activeSessionId === 'all'
+      ? 'All Spaces'
+      : sessions.find((s) => s.id === activeSessionId)?.name || 'Space';
+
+  const activeDailyPlan = dailyBudgetPlans[activeSessionId] || null;
+
+  const handleSaveDailyPlan = (plan: DailyBudgetPlan) => {
+    setDailyBudgetPlans((prev) => ({
+      ...prev,
+      [plan.sessionId]: plan,
+    }));
+  };
+
+  const handleDeleteDailyPlan = (sessionId: string) => {
+    setDailyBudgetPlans((prev) => {
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+  };
 
   // Session Handlers
   const handleAddSession = (newSessionData: Omit<Session, 'id' | 'createdAt'>) => {
@@ -204,9 +241,30 @@ export default function App() {
       carbonFootprint: carbonFootprint?.carbonFootprint
     };
 
-    // Check budget
+    // Check dynamic daily budget plan recalculation
+    const planKey = activeSessionId === 'all' ? 'all' : targetSessionId;
+    const activePlan = dailyBudgetPlans[planKey];
+    let triggeredDailyAlert = false;
+    if (activePlan) {
+      const planExpenses =
+        planKey === 'all'
+          ? [newExpense, ...expenses]
+          : [newExpense, ...expenses.filter((e) => (e.sessionId || defaultSessionId) === planKey)];
+      const nextMetrics = calculateDailyBudgetMetrics(activePlan, planExpenses);
+      if (nextMetrics.status === 'active' && nextMetrics.isOverToday) {
+        triggeredDailyAlert = true;
+        const alertMsg =
+          nextMetrics.daysAfterToday > 0
+            ? `Daily limit exceeded! Auto-recalculated to ${currencySymbol}${nextMetrics.recalculatedDailyFromTomorrow.toFixed(0)}/day for next ${nextMetrics.daysAfterToday}d.`
+            : `Today's daily allowance exceeded!`;
+        setBudgetAlert({ message: alertMsg, type: 'danger' });
+        setTimeout(() => setBudgetAlert(null), 5000);
+      }
+    }
+
+    // Check category budget
     const categoryBudget = budgets.find(b => b.categoryId === data.categoryId);
-    if (categoryBudget) {
+    if (categoryBudget && !triggeredDailyAlert) {
       const currentMonth = new Date().getMonth();
       const currentYear = new Date().getFullYear();
       
@@ -775,6 +833,15 @@ export default function App() {
                     <RegretNudge expense={unratedExpense} onRate={handleRateExpense} />
                   )}
                 </AnimatePresence>
+                <DailyBudgetCard
+                  plan={activeDailyPlan}
+                  expenses={filteredExpenses}
+                  sessionName={activeSessionName}
+                  sessionId={activeSessionId}
+                  onSavePlan={handleSaveDailyPlan}
+                  onDeletePlan={handleDeleteDailyPlan}
+                  variant="overview"
+                />
                 <TopCategoriesSummary expenses={filteredExpenses} categories={categories} />
                 <SubscriptionAlerts subscriptions={subscriptions} />
                 <Charts expenses={filteredExpenses.slice(0, 10)} categories={categories} />
@@ -821,18 +888,29 @@ export default function App() {
             )}
 
             {activeTab === 'budgets' && (
-              <div className="space-y-6">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-medium text-white/60">Monthly Budgets</h3>
-                  <BudgetManager 
-                    expenses={filteredExpenses}
-                    budgets={budgets} 
-                    categories={categories} 
-                    onUpdateBudgets={setBudgets} 
-                    onUpdateCategories={setCategories} 
-                  />
+              <div className="space-y-8">
+                <DailyBudgetCard
+                  plan={activeDailyPlan}
+                  expenses={filteredExpenses}
+                  sessionName={activeSessionName}
+                  sessionId={activeSessionId}
+                  onSavePlan={handleSaveDailyPlan}
+                  onDeletePlan={handleDeleteDailyPlan}
+                  variant="budgets"
+                />
+                <div className="space-y-6">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-medium text-white/60">Monthly Category Budgets</h3>
+                    <BudgetManager 
+                      expenses={filteredExpenses}
+                      budgets={budgets} 
+                      categories={categories} 
+                      onUpdateBudgets={setBudgets} 
+                      onUpdateCategories={setCategories} 
+                    />
+                  </div>
+                  <BudgetProgress expenses={filteredExpenses} budgets={budgets} categories={categories} />
                 </div>
-                <BudgetProgress expenses={filteredExpenses} budgets={budgets} categories={categories} />
               </div>
             )}
 
