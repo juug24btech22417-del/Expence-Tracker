@@ -18,7 +18,8 @@ import { SessionManagerModal } from './components/SessionManagerModal';
 import { DailyBudgetCard } from './components/DailyBudgetCard';
 import { calculateDailyBudgetMetrics } from './utils/dailyBudgetUtils';
 import { motion, AnimatePresence } from 'motion/react';
-import { parseExpenseWithAI, scanReceiptWithAI, parseAudioExpenseWithAI, parseSMSTransactionWithAI, estimateCarbonFootprintWithAI } from './services/geminiService';
+import { scanReceiptWithAI, parseAudioExpenseWithAI, estimateCarbonFootprintWithAI } from './services/geminiService';
+import { blobToBase64, getPreferredAudioMimeType, normalizeAudioMimeType } from './utils/audioRecorder';
 import { Waves } from './components/Waves';
 import { cn, triggerHaptic } from './utils';
 import { useTheme } from './contexts/ThemeContext';
@@ -86,12 +87,23 @@ export default function App() {
   const [isSplitBillOpen, setIsSplitBillOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [showSplash, setShowSplash] = useState(true);
-  const [budgetAlert, setBudgetAlert] = useState<{ message: string, type: 'warning' | 'danger' } | null>(null);
+  const [budgetAlert, setBudgetAlert] = useState<{ message: string; type: 'success' | 'warning' | 'danger' } | null>(null);
   const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
 
+  const alertTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const mediaRecorderRef = React.useRef<MediaRecorder | null>(null);
   const audioChunksRef = React.useRef<Blob[]>([]);
   const recordingStartTimeRef = React.useRef<number>(0);
+
+  const showToast = (message: string, type: 'success' | 'warning' | 'danger' = 'warning', durationMs = 5000) => {
+    if (alertTimeoutRef.current) {
+      clearTimeout(alertTimeoutRef.current);
+    }
+    setBudgetAlert({ message, type });
+    alertTimeoutRef.current = setTimeout(() => {
+      setBudgetAlert(null);
+    }, durationMs);
+  };
 
   useEffect(() => {
     localStorage.setItem('sessions', JSON.stringify(sessions));
@@ -257,12 +269,12 @@ export default function App() {
           nextMetrics.daysAfterToday > 0
             ? `Daily limit exceeded! Auto-recalculated to ${currencySymbol}${nextMetrics.recalculatedDailyFromTomorrow.toFixed(0)}/day for next ${nextMetrics.daysAfterToday}d.`
             : `Today's daily allowance exceeded!`;
-        setBudgetAlert({ message: alertMsg, type: 'danger' });
-        setTimeout(() => setBudgetAlert(null), 5000);
+        showToast(alertMsg, 'danger');
       }
     }
 
     // Check category budget
+    let triggeredCategoryAlert = false;
     const categoryBudget = budgets.find(b => b.categoryId === data.categoryId);
     if (categoryBudget && !triggeredDailyAlert) {
       const currentMonth = new Date().getMonth();
@@ -279,15 +291,16 @@ export default function App() {
       const categoryName = categories.find(c => c.id === data.categoryId)?.name || data.categoryId;
 
       if (newTotal > categoryBudget.amount) {
-        setBudgetAlert({ message: `You have exceeded your budget for ${categoryName}!`, type: 'danger' });
-        setTimeout(() => setBudgetAlert(null), 5000);
+        triggeredCategoryAlert = true;
+        showToast(`You have exceeded your budget for ${categoryName}!`, 'danger');
       } else if (newTotal >= categoryBudget.amount * 0.8) {
-        setBudgetAlert({ message: `You are approaching your budget limit for ${categoryName}.`, type: 'warning' });
-        setTimeout(() => setBudgetAlert(null), 5000);
+        triggeredCategoryAlert = true;
+        showToast(`You are approaching your budget limit for ${categoryName}.`, 'warning');
       }
     }
 
     setExpenses((prev) => [newExpense, ...prev]);
+    return { triggeredAlert: triggeredDailyAlert || triggeredCategoryAlert };
   };
 
   const updateExpense = (id: string, updates: Partial<Expense>) => {
@@ -350,71 +363,106 @@ export default function App() {
     return filteredExpenses.find(e => !e.regretStatus && new Date(e.date) <= threeDaysAgo);
   }, [filteredExpenses]);
 
+  const resolveCategoryId = (categoryName?: string): CategoryId => {
+    if (!categoryName) return 'other';
+    const normalized = categoryName.trim().toLowerCase();
+    const exact = categories.find(
+      (c) => c.id.toLowerCase() === normalized || c.name.toLowerCase() === normalized
+    );
+    if (exact) return exact.id;
+    const partial = categories.find(
+      (c) =>
+        c.name.toLowerCase().includes(normalized) ||
+        normalized.includes(c.name.toLowerCase())
+    );
+    return partial?.id || 'other';
+  };
+
   const handleVoiceLog = async () => {
     if (isListening) {
-      // Stop recording
       mediaRecorderRef.current?.stop();
       setIsListening(false);
       return;
     }
 
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      showToast("Voice recording is not supported in this browser.", "danger");
+      return;
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream);
+      const preferredMime = getPreferredAudioMimeType();
+      const mediaRecorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+
       mediaRecorderRef.current = mediaRecorder;
       audioChunksRef.current = [];
 
       mediaRecorder.ondataavailable = (e) => {
-        if (e.data.size > 0) {
+        if (e.data && e.data.size > 0) {
           audioChunksRef.current.push(e.data);
         }
       };
 
       mediaRecorder.onstop = async () => {
         const duration = Date.now() - recordingStartTimeRef.current;
-        
-        // Stop all tracks to release microphone
         stream.getTracks().forEach(track => track.stop());
 
-        if (duration < 1000) {
-          // Recording too short, ignore
+        if (duration < 350 || audioChunksRef.current.length === 0) {
+          showToast("Recording too short. Tap mic, speak your expense, then tap stop.", "warning");
           return;
         }
 
-        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-        
-        // Convert to base64
-        const reader = new FileReader();
-        reader.readAsDataURL(audioBlob);
-        reader.onloadend = async () => {
-          const base64Audio = (reader.result as string).split(',')[1];
-          
-          setIsProcessingVoice(true);
-          const result = await parseAudioExpenseWithAI(base64Audio, audioBlob.type, travelMode, baseCurrency, exchangeRates);
-          setIsProcessingVoice(false);
+        const actualMime = mediaRecorder.mimeType || preferredMime || 'audio/webm';
+        const audioBlob = new Blob(audioChunksRef.current, { type: actualMime });
 
-          if (result) {
-            const categoryId = categories.find(c => c.name.toLowerCase() === (result as any).category.toLowerCase())?.id || 'other';
-            addExpense({
-              amount: result.amount,
-              categoryId,
-              description: result.description,
-              originalAmount: result.originalAmount,
-              originalCurrency: result.originalCurrency,
-              alreadyConverted: true
-            });
-          } else {
-            alert("Couldn't understand that. Try again!");
+        if (audioBlob.size < 100) {
+          showToast("No audio captured. Please check your microphone and try again.", "warning");
+          return;
+        }
+
+        setIsProcessingVoice(true);
+        try {
+          const base64Audio = await blobToBase64(audioBlob);
+          const result = await parseAudioExpenseWithAI(
+            base64Audio,
+            normalizeAudioMimeType(actualMime),
+            travelMode,
+            baseCurrency,
+            exchangeRates,
+            categories
+          );
+
+          const categoryId = resolveCategoryId(result.category);
+          const addOutcome = await addExpense({
+            amount: result.amount,
+            categoryId,
+            description: result.description,
+            originalAmount: result.originalAmount,
+            originalCurrency: result.originalCurrency,
+            alreadyConverted: true
+          });
+
+          if (!addOutcome?.triggeredAlert) {
+            const catName = categories.find(c => c.id === categoryId)?.name || 'Other';
+            showToast(`Added ${currencySymbol}${Number(result.amount).toFixed(0)} • ${result.description} (${catName})`, 'success', 4000);
           }
-        };
+        } catch (err: any) {
+          console.error("Voice logging failed:", err);
+          showToast(err?.message || "Couldn't understand that. Try again!", 'danger');
+        } finally {
+          setIsProcessingVoice(false);
+        }
       };
 
-      mediaRecorder.start();
+      mediaRecorder.start(250);
       recordingStartTimeRef.current = Date.now();
       setIsListening(true);
-    } catch (err) {
+    } catch (err: any) {
       console.error("Error accessing microphone:", err);
-      alert("Could not access microphone. Please check permissions.");
+      showToast("Could not access microphone. Please check permissions.", "danger");
     }
   };
 
@@ -427,26 +475,43 @@ export default function App() {
       if (!file) return;
 
       setIsScanning(true);
-      const reader = new FileReader();
-      reader.onloadend = async () => {
-        const base64 = reader.result as string;
-        const result = await scanReceiptWithAI(base64, travelMode, baseCurrency, exchangeRates);
-        setIsScanning(false);
-        if (result) {
-          const categoryId = categories.find(c => c.name.toLowerCase() === (result as any).category.toLowerCase())?.id || 'other';
-          addExpense({
-            amount: result.amount,
-            categoryId,
-            description: result.description,
-            originalAmount: result.originalAmount,
-            originalCurrency: result.originalCurrency,
-            alreadyConverted: true
-          });
-        } else {
-          alert("Couldn't scan receipt. Try a clearer photo!");
+      try {
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            if (typeof reader.result === 'string') resolve(reader.result);
+            else reject(new Error("Couldn't read image file."));
+          };
+          reader.onerror = () => reject(new Error("Couldn't read image file."));
+          reader.readAsDataURL(file);
+        });
+
+        const result = await scanReceiptWithAI(
+          base64,
+          travelMode,
+          baseCurrency,
+          exchangeRates,
+          categories,
+          file.type || 'image/jpeg'
+        );
+        const categoryId = resolveCategoryId(result.category);
+        const addOutcome = await addExpense({
+          amount: result.amount,
+          categoryId,
+          description: result.description,
+          originalAmount: result.originalAmount,
+          originalCurrency: result.originalCurrency,
+          alreadyConverted: true
+        });
+        if (!addOutcome?.triggeredAlert) {
+          showToast(`Receipt added: ${currencySymbol}${Number(result.amount).toFixed(0)} • ${result.description}`, 'success', 4000);
         }
-      };
-      reader.readAsDataURL(file);
+      } catch (err: any) {
+        console.error("Receipt scan failed:", err);
+        showToast(err?.message || "Couldn't scan receipt. Try a clearer photo!", 'danger');
+      } finally {
+        setIsScanning(false);
+      }
     };
     input.click();
   };
@@ -496,17 +561,44 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* Budget Alert Toast */}
+      {/* Live Voice Listening Pill */}
+      <AnimatePresence>
+        {isListening && (
+          <motion.div
+            initial={{ opacity: 0, y: 30 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 30 }}
+            className="fixed bottom-24 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full border border-red-500/30 bg-black/85 px-5 py-2.5 shadow-2xl backdrop-blur-xl"
+          >
+            <span className="relative flex h-2.5 w-2.5">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-red-400 opacity-75"></span>
+              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-red-500"></span>
+            </span>
+            <p className="text-xs font-medium text-white">Listening... tap mic again to log</p>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Budget & Status Toast */}
       <AnimatePresence>
         {budgetAlert && (
           <motion.div
             initial={{ opacity: 0, y: 50 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 50 }}
-            className="fixed bottom-24 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full border border-white/10 bg-black/80 px-6 py-3 shadow-2xl backdrop-blur-xl"
+            className="fixed bottom-24 left-1/2 z-50 flex max-w-[90vw] -translate-x-1/2 items-center gap-3 rounded-full border border-white/10 bg-black/85 px-5 py-3 shadow-2xl backdrop-blur-xl"
           >
-            <div className={cn("h-2 w-2 rounded-full", budgetAlert.type === 'danger' ? "bg-red-500" : "bg-yellow-500")} />
-            <p className="text-sm font-medium text-white">{budgetAlert.message}</p>
+            <div
+              className={cn(
+                "h-2 w-2 shrink-0 rounded-full",
+                budgetAlert.type === 'danger'
+                  ? "bg-red-500"
+                  : budgetAlert.type === 'success'
+                    ? "bg-emerald-400"
+                    : "bg-yellow-500"
+              )}
+            />
+            <p className="text-xs sm:text-sm font-medium text-white">{budgetAlert.message}</p>
           </motion.div>
         )}
       </AnimatePresence>

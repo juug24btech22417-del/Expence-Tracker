@@ -38,6 +38,7 @@ export const ExpenseForm: React.FC<ExpenseFormProps> = ({ categories, sessions =
   const [date, setDate] = useState(getLocalDateString());
   const [smsText, setSmsText] = useState('');
   const [isParsing, setIsParsing] = useState(false);
+  const [smsError, setSmsError] = useState<string | null>(null);
 
   React.useEffect(() => {
     if (isOpen) {
@@ -52,17 +53,23 @@ export const ExpenseForm: React.FC<ExpenseFormProps> = ({ categories, sessions =
 
   const handleParseSMS = async () => {
     if (!smsText.trim()) return;
+    setSmsError(null);
     setIsParsing(true);
-    const result = await parseSMSTransactionWithAI(smsText);
-    setIsParsing(false);
-    if (result) {
-      setAmount(result.amount.toString());
-      setDescription(result.description);
-      const cat = categories.find(c => c.name.toLowerCase() === result.category.toLowerCase());
-      if (cat) setCategoryId(cat.id);
-      setSmsText('');
-    } else {
-      alert("Couldn't parse SMS. Try again!");
+    try {
+      const result = await parseSMSTransactionWithAI(smsText);
+      if (result) {
+        setAmount(result.amount.toString());
+        setDescription(result.description);
+        const cat = categories.find(c => c.name.toLowerCase() === result.category.toLowerCase());
+        if (cat) setCategoryId(cat.id);
+        setSmsText('');
+      } else {
+        setSmsError("Couldn't parse SMS. Try again!");
+      }
+    } catch (err: any) {
+      setSmsError(err?.message || "Couldn't parse SMS. Try again!");
+    } finally {
+      setIsParsing(false);
     }
   };
 
@@ -149,6 +156,9 @@ export const ExpenseForm: React.FC<ExpenseFormProps> = ({ categories, sessions =
                       {isParsing ? <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-white"></div> : <MessageSquare size={20} />}
                     </button>
                   </div>
+                  {smsError && (
+                    <p className="text-xs text-red-400">{smsError}</p>
+                  )}
                   
                   {/* Space / Session Selector */}
                   {sessions.length > 0 && (

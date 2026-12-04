@@ -20,20 +20,23 @@ export const BudgetManager: React.FC<BudgetManagerProps> = ({ expenses, budgets,
   const [tempBudgets, setTempBudgets] = useState<Budget[]>(budgets);
   const [tempCategories, setTempCategories] = useState<CategoryDefinition[]>(categories);
   const [isSuggesting, setIsSuggesting] = useState(false);
+  const [suggestStatus, setSuggestStatus] = useState<{ text: string; isError?: boolean } | null>(null);
 
   const handleSuggestBudgets = async () => {
+    setSuggestStatus(null);
     setIsSuggesting(true);
-    const suggestion = await suggestBudgetsWithAI(expenses, categories, baseCurrency);
-    setIsSuggesting(false);
-    if (suggestion) {
+    try {
+      const suggestion = await suggestBudgetsWithAI(expenses, categories, baseCurrency);
       const newBudgets = suggestion.suggestions.map(s => ({
         categoryId: s.categoryId as CategoryId,
         amount: s.suggestedAmount
       }));
       setTempBudgets(newBudgets);
-      alert("AI Budget Suggestions applied! Review them and click Save.");
-    } else {
-      alert("Failed to get AI budget suggestions.");
+      setSuggestStatus({ text: "AI Budget Suggestions applied! Review them and click Save." });
+    } catch (err: any) {
+      setSuggestStatus({ text: err?.message || "Failed to get AI budget suggestions.", isError: true });
+    } finally {
+      setIsSuggesting(false);
     }
   };
 
@@ -98,6 +101,12 @@ export const BudgetManager: React.FC<BudgetManagerProps> = ({ expenses, budgets,
                     <X size={20} />
                   </button>
                 </div>
+
+                {suggestStatus && (
+                  <p className={`mb-4 rounded-xl border px-3 py-2 text-xs ${suggestStatus.isError ? 'border-red-500/30 bg-red-500/10 text-red-300' : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'}`}>
+                    {suggestStatus.text}
+                  </p>
+                )}
 
                 <div className="space-y-6 max-h-[60vh] overflow-y-auto pr-2">
                   {tempCategories.map((cat) => {

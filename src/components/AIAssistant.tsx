@@ -6,6 +6,7 @@ import { chatWithAIAssistant } from '../services/geminiService';
 import { Expense, CategoryDefinition, CategoryId } from '../types';
 import { useCurrency } from '../contexts/CurrencyContext';
 import { triggerHaptic } from '../utils';
+import { blobToBase64, getPreferredAudioMimeType, normalizeAudioMimeType } from '../utils/audioRecorder';
 
 interface AIAssistantProps {
   expenses: Expense[];
@@ -46,14 +47,22 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({ expenses, budgets, cat
       return;
     }
 
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setMessages(prev => [...prev, { role: 'ai', content: 'Voice recording is not supported in this browser.' }]);
+      return;
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream);
+      const preferredMime = getPreferredAudioMimeType();
+      const mediaRecorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
       mediaRecorderRef.current = mediaRecorder;
       audioChunksRef.current = [];
 
       mediaRecorder.ondataavailable = (e) => {
-        if (e.data.size > 0) {
+        if (e.data && e.data.size > 0) {
           audioChunksRef.current.push(e.data);
         }
       };
@@ -62,34 +71,39 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({ expenses, budgets, cat
         const duration = Date.now() - recordingStartTimeRef.current;
         stream.getTracks().forEach(track => track.stop());
 
-        if (duration < 1000) return;
+        if (duration < 350 || audioChunksRef.current.length === 0) {
+          setMessages(prev => [...prev, { role: 'ai', content: 'Recording was too short. Hold or speak a little longer and try again.' }]);
+          return;
+        }
 
-        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-        const reader = new FileReader();
-        reader.readAsDataURL(audioBlob);
-        reader.onloadend = async () => {
-          const base64Audio = (reader.result as string).split(',')[1];
-          
-          setMessages(prev => [...prev, { role: 'user', content: '🎤 Voice message sent', isAudio: true }]);
-          setIsLoading(true);
+        const actualMime = mediaRecorder.mimeType || preferredMime || 'audio/webm';
+        const audioBlob = new Blob(audioChunksRef.current, { type: actualMime });
 
+        setMessages(prev => [...prev, { role: 'user', content: '🎤 Voice message sent', isAudio: true }]);
+        setIsLoading(true);
+
+        try {
+          const base64Audio = await blobToBase64(audioBlob);
           const response = await chatWithAIAssistant(
-            "I sent a voice message. Please process it.", 
+            "I sent a voice message. Please process it.",
             expenses, budgets, categories, baseCurrency, travelMode, exchangeRates,
-            { base64Audio, mimeType: audioBlob.type }
+            { base64Audio, mimeType: normalizeAudioMimeType(actualMime) }
           );
-          
-          setIsLoading(false);
           handleAIResponse(response);
-        };
+        } catch (err: any) {
+          console.error("Voice assistant error:", err);
+          setMessages(prev => [...prev, { role: 'ai', content: err?.message || "Couldn't process that voice message. Please try again." }]);
+        } finally {
+          setIsLoading(false);
+        }
       };
 
-      mediaRecorder.start();
+      mediaRecorder.start(250);
       recordingStartTimeRef.current = Date.now();
       setIsListening(true);
     } catch (err) {
       console.error("Error accessing microphone:", err);
-      alert("Could not access microphone. Please check permissions.");
+      setMessages(prev => [...prev, { role: 'ai', content: 'Could not access microphone. Please check permissions.' }]);
     }
   };
 
@@ -122,9 +136,14 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({ expenses, budgets, cat
     setMessages(prev => [...prev, { role: 'user', content: userMessage }]);
     setIsLoading(true);
 
-    const response = await chatWithAIAssistant(userMessage, expenses, budgets, categories, baseCurrency, travelMode, exchangeRates);
-    setIsLoading(false);
-    handleAIResponse(response);
+    try {
+      const response = await chatWithAIAssistant(userMessage, expenses, budgets, categories, baseCurrency, travelMode, exchangeRates);
+      handleAIResponse(response);
+    } catch (err: any) {
+      setMessages(prev => [...prev, { role: 'ai', content: err?.message || "Sorry, I'm having trouble connecting right now. Please try again." }]);
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   return (

@@ -4,6 +4,7 @@ import { X, Users, Sparkles, Mic, Camera, Square, Plus, Trash2 } from 'lucide-re
 import { GlassCard } from './GlassCard';
 import { splitBillWithAI, splitBillAudioWithAI, splitBillReceiptWithAI } from '../services/geminiService';
 import { useCurrency } from '../contexts/CurrencyContext';
+import { blobToBase64, getPreferredAudioMimeType, normalizeAudioMimeType } from '../utils/audioRecorder';
 
 interface SavedGroup {
   id: string;
@@ -21,6 +22,7 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({ isOpen, setIsOpe
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [isListening, setIsListening] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<{ total: number; splits: { person: string; amount: number; items: string[] }[] } | null>(null);
 
   const [savedGroups, setSavedGroups] = useState<SavedGroup[]>(() => {
@@ -67,10 +69,16 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({ isOpen, setIsOpe
 
   const handleProcessText = async () => {
     if (!input.trim()) return;
+    setErrorMsg(null);
     setIsLoading(true);
-    const res = await splitBillWithAI(input, baseCurrency);
-    setResult(res);
-    setIsLoading(false);
+    try {
+      const res = await splitBillWithAI(input, baseCurrency);
+      setResult(res);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Could not split bill. Please try again.');
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const handleVoiceInput = async () => {
@@ -80,14 +88,23 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({ isOpen, setIsOpe
       return;
     }
 
+    setErrorMsg(null);
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setErrorMsg('Voice recording is not supported in this browser.');
+      return;
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream);
+      const preferredMime = getPreferredAudioMimeType();
+      const mediaRecorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
       mediaRecorderRef.current = mediaRecorder;
       audioChunksRef.current = [];
 
       mediaRecorder.ondataavailable = (e) => {
-        if (e.data.size > 0) {
+        if (e.data && e.data.size > 0) {
           audioChunksRef.current.push(e.data);
         }
       };
@@ -96,50 +113,68 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({ isOpen, setIsOpe
         const duration = Date.now() - recordingStartTimeRef.current;
         stream.getTracks().forEach(track => track.stop());
 
-        if (duration < 1000) {
-          return; // Ignore if less than 1 second
+        if (duration < 350 || audioChunksRef.current.length === 0) {
+          setErrorMsg('Recording too short. Speak clearly and try again.');
+          return;
         }
 
-        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-        const reader = new FileReader();
-        reader.readAsDataURL(audioBlob);
-        reader.onloadend = async () => {
-          const base64Audio = (reader.result as string).split(',')[1];
-          setIsLoading(true);
-          const res = await splitBillAudioWithAI(base64Audio, audioBlob.type, baseCurrency);
+        const actualMime = mediaRecorder.mimeType || preferredMime || 'audio/webm';
+        const audioBlob = new Blob(audioChunksRef.current, { type: actualMime });
+
+        setIsLoading(true);
+        try {
+          const base64Audio = await blobToBase64(audioBlob);
+          const res = await splitBillAudioWithAI(
+            base64Audio,
+            normalizeAudioMimeType(actualMime),
+            baseCurrency
+          );
           setResult(res);
+        } catch (err: any) {
+          setErrorMsg(err?.message || "Couldn't understand that audio. Try again.");
+        } finally {
           setIsLoading(false);
-        };
+        }
       };
 
-      mediaRecorder.start();
+      mediaRecorder.start(250);
       recordingStartTimeRef.current = Date.now();
       setIsListening(true);
     } catch (err) {
       console.error("Error accessing microphone:", err);
-      alert("Could not access microphone. Please check permissions.");
+      setErrorMsg("Could not access microphone. Please check permissions.");
     }
   };
 
   const handleReceiptScan = async () => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'image/*';
-    input.onchange = async (e) => {
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = 'image/*';
+    fileInput.onchange = async (e) => {
       const file = (e.target as HTMLInputElement).files?.[0];
       if (!file) return;
 
+      setErrorMsg(null);
       setIsLoading(true);
-      const reader = new FileReader();
-      reader.onloadend = async () => {
-        const base64 = reader.result as string;
-        const res = await splitBillReceiptWithAI(base64, baseCurrency);
+      try {
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            if (typeof reader.result === 'string') resolve(reader.result);
+            else reject(new Error('Could not read receipt image.'));
+          };
+          reader.onerror = () => reject(new Error('Could not read receipt image.'));
+          reader.readAsDataURL(file);
+        });
+        const res = await splitBillReceiptWithAI(base64, baseCurrency, file.type || 'image/jpeg');
         setResult(res);
+      } catch (err: any) {
+        setErrorMsg(err?.message || "Couldn't scan receipt. Please try again.");
+      } finally {
         setIsLoading(false);
-      };
-      reader.readAsDataURL(file);
+      }
     };
-    input.click();
+    fileInput.click();
   };
 
   return (
@@ -260,6 +295,12 @@ export const SplitBillModal: React.FC<SplitBillModalProps> = ({ isOpen, setIsOpe
                       disabled={isLoading || isListening}
                     />
                   </div>
+
+                  {errorMsg && (
+                    <p className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                      {errorMsg}
+                    </p>
+                  )}
 
                   <button
                     onClick={handleProcessText}
